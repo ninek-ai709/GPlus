@@ -2,7 +2,7 @@
 
 **Per-game colour profiles for Windows.** Set up the picture you want for each game, then let GPlus switch it in when that game is focused. When you switch away, your desktop profile comes back.
 
-> **First public beta.** GPlus is still in beta. Upcoming updates will focus on performance improvements and more features.
+> **Version 1.0.** The first official release of GPlus.
 
 <p align="center">
   <img src="assets/logo.png" alt="GPlus logo" width="72">
@@ -16,9 +16,9 @@
 
 ## Profiles that follow your games
 
-GPlus lets you tune gamma, brightness, vibrance, and colour filters separately for each game. Add a game by entering its executable name, browsing to it, or selecting a running app. **Auto-switch** applies its profile when the app is focused; **Live preview** lets you try the selected profile from GPlus.
+GPlus lets you tune gamma, brightness, contrast, vibrance, hue, sharpening, and colour filters separately for each game. Drag a slider or click its value to type an exact number. Add a game by entering its executable name, browsing to it, or selecting a running app. **Auto-switch** applies its profile when the app is focused; **Live preview** lets you try the selected profile from GPlus.
 
-Quick Looks are handy starting points, and every setting can be fine-tuned. Profiles save automatically.
+Quick Looks are handy starting points, and every setting can be fine-tuned. Profiles save automatically. Pick a violet, blue, mint, rose, or amber theme in Settings; the whole interface takes on that colour. A short logo reveal welcomes you on launch; it stays out of the way when GPlus starts minimized to the tray.
 
 Click **Find** in the sidebar to scan installed games from Steam and Epic Games. Add profiles one at a time or all at once; GPlus reads each launcher's local game records and attaches available cover art automatically.
 
@@ -32,13 +32,13 @@ Set up a game, preview changes, and tune the picture with Quick Looks and indivi
 
 ### Before and after
 
-The Visualize tab renders the profile into a comparison you can record. Choose the built-in test scene, Tarkov art, or one of your own screenshots; drag the divider or switch to side-by-side. Gamma and NVIDIA vibrance changes aren't captured by typical screen recorders, so the comparison is rendered inside the app. While Visualize is open, the real display stays neutral.
+The Visualize tab renders the profile into a comparison you can record. Choose the built-in test scene, Tarkov art, or one of your own screenshots; drag the divider or switch to side-by-side. Sharpen is shown here too, so you can see it before launching the game. Gamma and NVIDIA vibrance changes aren't captured by typical screen recorders, so the comparison is rendered inside the app. While Visualize is open, the real display stays neutral.
 
 ![Before and after comparison in the Visualize tab](assets/screenshots/visualize.png)
 
 ### Settings and monitor choices
 
-Choose which monitors receive gamma, brightness, and NVIDIA vibrance. Colour filters—and vibrance on other graphics cards—use a Windows-wide filter and therefore apply to every display. Settings also include tray behavior, launch at sign-in, and performance information.
+Choose which monitors receive gamma, brightness, and NVIDIA vibrance. Hue, colour filters, and vibrance on other graphics cards use a Windows-wide filter and therefore apply to every display. Settings also include tray behavior, launch at sign-in, and performance information.
 
 ![GPlus settings showing monitor selection, startup and tray options, and performance details](assets/screenshots/settings.png)
 
@@ -60,25 +60,28 @@ It does not inject code into a game, read or write game memory, change game file
 |---|---|
 | **Gamma** | Changes the display's tonal curve. `1.00` is neutral; higher settings lift darker tones. |
 | **Brightness** | Adjusts brightness through the display gamma ramp. `0` is neutral. |
+| **Contrast** | Deepens shadows and brightens highlights (or flattens the picture) through the display gamma ramp. Pure black and white are kept. `0` is neutral. |
 | **Vibrance** | Changes colour intensity. On NVIDIA, `50` preserves the current driver setting and higher values raise it. Other graphics cards use the Windows colour filter. |
+| **Hue Color** | Rotates the screen's colour palette from `−180°` to `+180°`. `0°` is neutral; the Windows colour matrix applies it across displays. |
+| **Sharpen** | NVIDIA driver image sharpening, set per game in the driver profile for that game's .exe. It runs inside the game, so it costs GPlus nothing, and applies the next time the game starts. Needs an NVIDIA card; if the driver refuses the change, run GPlus as administrator once. |
 | **Colour filter** | Choose Protan (red-weak), Deutan (green-weak), Tritan (blue-weak), or Mono. **Correct** shifts colour differences to help distinguish them; **Simulate** previews how that vision type sees colour. Severity and strength tune the effect. |
 
 ## How it works
 
 GPlus has a small interface and a separate colour-engine thread. Windows wakes the engine when the focused app changes or a setting is edited. The engine checks the app's executable name, picks the matching profile, and applies only changed display settings. It sleeps between updates and periodically reasserts gamma in case a game resets it.
 
-Gamma and brightness use the Windows display gamma ramp. NVIDIA vibrance goes through the NVIDIA driver API. Colour filters use a Windows screen-wide colour matrix. When GPlus exits, it restores the display's original colour settings.
+Gamma, brightness, and contrast use the Windows display gamma ramp. NVIDIA vibrance goes through the NVIDIA driver API. Hue and colour filters use a Windows screen-wide colour matrix. Sharpen is written to the NVIDIA driver profile for each game (the same place as NVIDIA Control Panel's Program Settings); setting it to 0 or removing the game clears it again. When GPlus exits, it restores the display's original colour settings.
 
 ## Run it or build it
 
 Download the ready-to-run Windows build from [Releases](https://github.com/antoniovcs/GPlus/releases):
 
-1. Download `GammaBooster.exe` from the latest beta release.
-2. Run `GammaBooster.exe`.
+1. Download `GPlus.exe` from the latest release.
+2. Run `GPlus.exe`.
 3. Add a game from the left sidebar and set its executable, such as `EscapeFromTarkov.exe`.
 4. Choose a Quick Look or adjust the controls. Keep Auto-switch on to activate profiles as you change apps.
 
-To build the app yourself, install Rust with `rustup` and double-click `build.bat`. The script builds a release executable and copies it to `GammaBooster.exe`. Visual Studio Build Tools may be needed if Rust requests them. Without the Windows SDK, the build still works but may omit the embedded icon.
+To build the app yourself, install Rust with `rustup` and double-click `build.bat`. The script builds a release executable and copies it to `GPlus.exe`. Visual Studio Build Tools may be needed if Rust requests them. Without the Windows SDK, the build still works but may omit the embedded icon.
 
 ## Tray, monitors, and compatibility
 

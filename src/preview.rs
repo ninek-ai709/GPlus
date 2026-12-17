@@ -25,7 +25,9 @@ pub fn render(src: &Source, p: &Profile) -> ColorImage {
     let (m, lut) = engine::preview_pipeline(p);
     let identity = engine::is_identity(&m);
     let f = |v: f64| -> usize { (v * 255.0).round().clamp(0.0, 255.0) as usize };
-    let pixels = src.rgb.iter().map(|px| {
+    let sharpened = sharpen_pixels(src, p.sharpen);
+    let pixels = src.rgb.iter().enumerate().map(|(index, original)| {
+        let px = sharpened.as_ref().map_or(*original, |pixels| pixels[index]);
         if identity {
             Color32::from_rgb(lut[px[0] as usize], lut[px[1] as usize], lut[px[2] as usize])
         } else {
@@ -40,6 +42,32 @@ pub fn render(src: &Source, p: &Profile) -> ColorImage {
     ColorImage { size: [src.w, src.h], pixels }
 }
 
+/// Spatial sharpening for Visualize images. Windows' global colour APIs cannot sharpen the live desktop.
+fn sharpen_pixels(src: &Source, amount: i32) -> Option<Vec<[u8; 3]>> {
+    if amount <= 0 { return None; }
+    let strength = amount.clamp(0, 100) as f32 / 100.0 * 1.35;
+    let mut out = Vec::with_capacity(src.rgb.len());
+    for y in 0..src.h {
+        for x in 0..src.w {
+            let at = |x: usize, y: usize| src.rgb[y * src.w + x];
+            let c = at(x, y);
+            let left = at(x.saturating_sub(1), y);
+            let right = at((x + 1).min(src.w - 1), y);
+            let up = at(x, y.saturating_sub(1));
+            let down = at(x, (y + 1).min(src.h - 1));
+            let mut sharpened = [0; 3];
+            for channel in 0..3 {
+                let blur = (c[channel] as f32 * 4.0 + left[channel] as f32 + right[channel] as f32
+                    + up[channel] as f32 + down[channel] as f32) / 8.0;
+                sharpened[channel] = (c[channel] as f32 + (c[channel] as f32 - blur) * strength)
+                    .round().clamp(0.0, 255.0) as u8;
+            }
+            out.push(sharpened);
+        }
+    }
+    Some(out)
+}
+
 /// One colour through the same pipeline (for the swatch strip).
 pub fn process_color(c: [u8; 3], p: &Profile) -> Color32 {
     let src = Source { w: 1, h: 1, rgb: vec![c] };
@@ -51,6 +79,19 @@ pub fn load_file(path: &std::path::Path) -> Option<Source> {
     let img = image::open(path).ok()?.to_rgb8();
     Some(fit(img))
 }
+
+/// Loads game artwork as a small thumbnail: cover art is only ever drawn a few hundred pixels
+/// wide, so there's no reason to keep a 1280 px copy of it in memory.
+pub fn load_thumb(path: &std::path::Path) -> Option<ColorImage> {
+    let img = image::open(path).ok()?;
+    let img = if img.width() > THUMB_W || img.height() > THUMB_H {
+        img.resize(THUMB_W, THUMB_H, image::imageops::FilterType::Triangle)
+    } else { img };
+    let rgba = img.to_rgba8();
+    Some(ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+}
+const THUMB_W: u32 = 480;
+const THUMB_H: u32 = 480;
 
 pub fn from_png_bytes(bytes: &[u8]) -> Option<Source> {
     Some(fit(image::load_from_memory(bytes).ok()?.to_rgb8()))

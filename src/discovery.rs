@@ -229,7 +229,7 @@ fn registry_steam_path() -> Option<PathBuf> {
         if RegQueryValueExW(key, value.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut size) != 0 || size < 2 {
             RegCloseKey(key); return None;
         }
-        let mut data = vec![0u16; (size as usize + 1) / 2];
+        let mut data = vec![0u16; (size as usize).div_ceil(2)];
         let ok = RegQueryValueExW(key, value.as_ptr(), std::ptr::null_mut(), &mut kind, data.as_mut_ptr() as *mut u8, &mut size) == 0;
         RegCloseKey(key);
         if !ok { return None; }

@@ -298,14 +298,14 @@ mod win {
         d.callback = WM_TRAY;
         d.icon = app_icon(GetSystemMetrics(49), GetSystemMetrics(50));
         let tip = TIP.lock().map(|t| t.clone()).unwrap_or_default();
-        copy_wide(&mut d.tip, if tip.is_empty() { "Gamma Booster" } else { &tip });
+        copy_wide(&mut d.tip, if tip.is_empty() { "GPlus" } else { &tip });
         Shell_NotifyIconW(NIM_ADD, &d) != 0
     }
 
     unsafe fn show_menu(hwnd: HWND) {
         let menu = CreatePopupMenu();
         if menu.is_null() { return; }
-        let open = wide("Open Gamma Booster");
+        let open = wide("Open GPlus");
         let exit = wide("Exit");
         AppendMenuW(menu, 0 /* MF_STRING */, ID_OPEN, open.as_ptr());
         AppendMenuW(menu, 0x800 /* MF_SEPARATOR */, 0, std::ptr::null());

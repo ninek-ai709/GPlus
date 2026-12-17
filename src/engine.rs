@@ -14,7 +14,17 @@ pub struct Profile {
     pub exe: String,
     pub gamma: f32,
     pub brightness: i32,
+    /// -50..50. 0 is neutral; applied through the display gamma ramp as an S-curve.
+    #[serde(default)]
+    pub contrast: i32,
     pub vibrance: i32,
+    /// -180..180 degrees, applied by the Windows screen colour matrix.
+    #[serde(default)]
+    pub hue: i32,
+    /// 0..100. NVIDIA driver image sharpening for this game (set in the driver's profile for the
+    /// .exe, so it applies when the game starts); also previewed in Visualize.
+    #[serde(default)]
+    pub sharpen: i32,
     /// 0 off, 1 protan, 2 deutan, 3 tritan, 4 monochrome (achromatopsia)
     pub colorblind_mode: usize,
     pub colorblind_strength: i32,
@@ -33,8 +43,9 @@ fn full_severity() -> i32 { 100 }
 
 impl Profile {
     pub fn desktop() -> Self {
-        Self { name: "Desktop (default)".into(), exe: String::new(), gamma: 1.0, brightness: 0, vibrance: 50,
-            colorblind_mode: 0, colorblind_strength: 100, colorblind_simulate: false, colorblind_severity: 100, banner_path: None }
+        Self { name: "Desktop (default)".into(), exe: String::new(), gamma: 1.0, brightness: 0, contrast: 0, vibrance: 50,
+            hue: 0, sharpen: 0, colorblind_mode: 0, colorblind_strength: 100, colorblind_simulate: false,
+            colorblind_severity: 100, banner_path: None }
     }
     pub fn tarkov() -> Self {
         Self { name: "Escape from Tarkov".into(), exe: "EscapeFromTarkov.exe".into(), gamma: 1.20, brightness: 5,
@@ -136,7 +147,7 @@ impl Drop for EngineHandle {
 // --------------------------------------------------------------------------- worker
 
 fn tray_tip(name: &str) -> String {
-    let tip = format!("Gamma Booster · {name}");
+    let tip = format!("GPlus · {name}");
     tip.chars().take(120).collect()
 }
 
@@ -146,7 +157,7 @@ fn worker(shared: Arc<Shared>, main_hwnd: isize, repaint: impl Fn()) {
         .unwrap_or_default();
     let mut out = Output::new();
     // The tray icon lives on this thread because it pumps messages.
-    let tray = shell::Tray::create(main_hwnd, "Gamma Booster");
+    let tray = shell::Tray::create(main_hwnd, "GPlus");
     {
         let mut s = shared.status.lock().unwrap_or_else(|e| e.into_inner());
         s.nvidia = out.nvidia.available();
@@ -190,10 +201,11 @@ fn worker(shared: Arc<Shared>, main_hwnd: isize, repaint: impl Fn()) {
         // 4. Report back; only wake the UI if something it shows actually changed.
         let changed = {
             let mut s = shared.status.lock().unwrap_or_else(|e| e.into_inner());
-            let changed = s.active != index || s.foreground != exe || s.gamma_ok != gamma_ok;
+            let changed = s.active != index || s.foreground != exe || s.gamma_ok != gamma_ok || s.filter != out.filter_ok;
             s.active = index;
             s.foreground = exe;
             s.gamma_ok = gamma_ok;
+            s.filter = out.filter_ok;
             if last_active != index { s.switches += 1; }
             changed
         };
@@ -227,9 +239,10 @@ struct Output {
     originals: Vec<(Vec<u16>, sys::Ramp)>,
     nvidia: sys::Nvidia,
     filter: sys::ScreenFilter,
-    last_ramp: Option<(f32, i32, Vec<String>)>,
+    last_ramp: Option<(f32, i32, i32, Vec<String>)>,
     last_vibrance: Option<(i32, Vec<String>)>,
     last_matrix: Option<[[f64; 3]; 3]>,
+    filter_ok: bool,
     gamma_ok: bool,
 }
 
@@ -239,13 +252,13 @@ impl Output {
             .filter_map(|m| sys::get_ramp(&m).map(|r| (m, r)))
             .collect();
         Self { originals, nvidia: sys::Nvidia::new(), filter: sys::ScreenFilter::new(),
-            last_ramp: None, last_vibrance: None, last_matrix: None, gamma_ok: true }
+            last_ramp: None, last_vibrance: None, last_matrix: None, filter_ok: false, gamma_ok: true }
     }
 
     fn apply(&mut self, p: &Profile, off: &[String], reassert: bool) -> bool {
-        let key = (p.gamma, p.brightness, off.to_vec());
+        let key = (p.gamma, p.brightness, p.contrast, off.to_vec());
         if reassert || self.last_ramp.as_ref() != Some(&key) {
-            self.gamma_ok = self.set_ramps(p.gamma, p.brightness, off, reassert);
+            self.gamma_ok = self.set_ramps(p.gamma, p.brightness, p.contrast, off, reassert);
             self.last_ramp = Some(key);
         }
         let vkey = (p.vibrance, off.to_vec());
@@ -255,21 +268,21 @@ impl Output {
         }
         let matrix = screen_matrix(p, self.nvidia.available());
         if self.last_matrix != Some(matrix) {
-            self.filter.apply(matrix);
-            self.last_matrix = Some(matrix);
+            self.filter_ok = self.filter.apply(matrix);
+            self.last_matrix = self.filter_ok.then_some(matrix);
         }
         self.gamma_ok
     }
 
-    fn set_ramps(&self, gamma: f32, brightness: i32, off: &[String], only_if_reset: bool) -> bool {
-        let neutral = (gamma - 1.0).abs() < 0.005 && brightness == 0;
-        let built = if neutral { None } else { Some(build_ramp(gamma, brightness)) };
+    fn set_ramps(&self, gamma: f32, brightness: i32, contrast: i32, off: &[String], only_if_reset: bool) -> bool {
+        let neutral = (gamma - 1.0).abs() < 0.005 && brightness == 0 && contrast == 0;
+        let built = if neutral { None } else { Some(build_ramp(gamma, brightness, contrast)) };
         let mut ok = true;
         for device in sys::monitors() {
             let excluded = off.iter().any(|o| o.eq_ignore_ascii_case(&device_name(&device)));
             let ramp = match (&built, excluded) {
                 (Some(r), false) => *r,
-                _ => self.originals.iter().find(|(n, _)| *n == device).map(|(_, r)| *r).unwrap_or_else(|| build_ramp(1.0, 0)),
+                _ => self.originals.iter().find(|(n, _)| *n == device).map(|(_, r)| *r).unwrap_or_else(|| build_ramp(1.0, 0, 0)),
             };
             if only_if_reset && sys::get_ramp(&device).is_some_and(|cur| cur == ramp) { continue; }
             if !sys::set_ramp(&device, &ramp) && !excluded { ok = false; }
@@ -346,7 +359,19 @@ fn profile_colorblind(p: &Profile) -> M3 {
 /// The matrix sent to the Windows screen filter. With NVIDIA, vibrance above 50 is done by the driver.
 fn screen_matrix(p: &Profile, nvidia: bool) -> M3 {
     let saturation = if nvidia && p.vibrance >= 50 { 1.0 } else { p.vibrance as f64 / 50.0 };
-    mul(profile_colorblind(p), saturation_matrix(saturation))
+    mul(hue_matrix(p.hue), mul(profile_colorblind(p), saturation_matrix(saturation)))
+}
+
+/// Rotates colour around the gray axis while preserving neutral gray values.
+pub fn hue_matrix(degrees: i32) -> M3 {
+    if degrees == 0 { return identity(); }
+    let angle = degrees.clamp(-180, 180) as f64 * std::f64::consts::PI / 180.0;
+    let (cos, sin) = (angle.cos(), angle.sin());
+    [
+        [0.213 + cos * 0.787 - sin * 0.213, 0.715 - cos * 0.715 - sin * 0.715, 0.072 - cos * 0.072 + sin * 0.928],
+        [0.213 - cos * 0.213 + sin * 0.143, 0.715 + cos * 0.285 + sin * 0.140, 0.072 - cos * 0.072 - sin * 0.283],
+        [0.213 - cos * 0.213 - sin * 0.787, 0.715 - cos * 0.715 + sin * 0.715, 0.072 + cos * 0.928 + sin * 0.072],
+    ]
 }
 
 /// Everything the profile does, as (colour matrix, 8-bit tone curve), for the in-app preview.
@@ -354,8 +379,8 @@ fn screen_matrix(p: &Profile, nvidia: bool) -> M3 {
 pub fn preview_pipeline(p: &Profile) -> (M3, [u8; 256]) {
     let v = p.vibrance as f64;
     let saturation = if v >= 50. { 1.0 + (v - 50.) / 50. * 0.9 } else { v / 50. };
-    let m = mul(profile_colorblind(p), saturation_matrix(saturation));
-    let ramp = build_ramp(p.gamma, p.brightness);
+    let m = mul(hue_matrix(p.hue), mul(profile_colorblind(p), saturation_matrix(saturation)));
+    let ramp = build_ramp(p.gamma, p.brightness, p.contrast);
     let mut lut = [0u8; 256];
     for (i, l) in lut.iter_mut().enumerate() { *l = (ramp[i] >> 8) as u8; }
     (m, lut)
@@ -363,17 +388,33 @@ pub fn preview_pipeline(p: &Profile) -> (M3, [u8; 256]) {
 
 pub fn is_identity(m: &M3) -> bool { *m == identity() }
 
-pub fn build_ramp(gamma: f32, brightness: i32) -> sys::Ramp {
+pub fn build_ramp(gamma: f32, brightness: i32, contrast: i32) -> sys::Ramp {
     let mut ramp = [0u16; 768];
     let offset = brightness as f64 / 100.0 * 0.5;
+    let c = contrast.clamp(-50, 50) as f64 / 50.0;
     for i in 0..256 {
-        let v = ((i as f64 / 255.0).powf(1.0 / gamma as f64) + offset).clamp(0.0, 1.0);
+        let v = (i as f64 / 255.0).powf(1.0 / gamma as f64);
+        let v = apply_contrast(v, c);
+        let v = (v + offset).clamp(0.0, 1.0);
         let n = (v * 65535.0).round() as u16;
         ramp[i] = n;
         ramp[256 + i] = n;
         ramp[512 + i] = n;
     }
     ramp
+}
+
+/// Contrast around mid-grey. `c` is -1..1. Raising it blends toward a smooth S-curve, which
+/// deepens shadows and brightens highlights while black and white stay put (no clipping).
+/// Lowering it pulls the curve toward mid-grey for a flatter, softer picture.
+fn apply_contrast(v: f64, c: f64) -> f64 {
+    if c > 0.0 {
+        let s = v * v * (3.0 - 2.0 * v);
+        v + (s - v) * c
+    } else if c < 0.0 {
+        let flat = 0.5 + (v - 0.5) * 0.6;
+        v + (flat - v) * -c
+    } else { v }
 }
 
 #[cfg(test)]
@@ -383,7 +424,7 @@ mod tests {
     fn neutral_is_identity() {
         let m = mul(colorblind_matrix(0, 1.0, false, 1.0), saturation_matrix(1.0));
         assert_eq!(m, identity());
-        let r = build_ramp(1.0, 0);
+        let r = build_ramp(1.0, 0, 0);
         assert_eq!(r[0], 0);
         assert_eq!(r[255], 65535);
         assert_eq!(r[128], (128.0 / 255.0 * 65535.0f64).round() as u16);
@@ -414,11 +455,23 @@ mod tests {
         assert_eq!(p.colorblind_severity, 100);
     }
     #[test]
+    fn contrast_keeps_black_and_white_and_steepens_mid() {
+        let up = build_ramp(1.0, 0, 50);
+        assert_eq!(up[0], 0);
+        assert_eq!(up[255], 65535);
+        assert!(up[64] < build_ramp(1.0, 0, 0)[64]);
+        assert!(up[192] > build_ramp(1.0, 0, 0)[192]);
+        let down = build_ramp(1.0, 0, -50);
+        assert!(down[0] > 0 && down[255] < 65535);
+    }
+    #[test]
     fn ramp_is_monotonic() {
         for g in [0.3f32, 1.0, 1.2, 3.0] {
             for b in [-50, 0, 50] {
-                let r = build_ramp(g, b);
-                assert!(r[..256].windows(2).all(|w| w[0] <= w[1]));
+                for c in [-50, -20, 0, 20, 50] {
+                    let r = build_ramp(g, b, c);
+                    assert!(r[..256].windows(2).all(|w| w[0] <= w[1]));
+                }
             }
         }
     }

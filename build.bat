@@ -8,7 +8,7 @@ if not exist "%CARGO%" set "CARGO=cargo"
 "%CARGO%" build --release
 if errorlevel 1 exit /b 1
 
-copy /Y "target\release\game-color-profiles.exe" "GammaBooster.exe" >nul
+copy /Y "target\release\game-color-profiles.exe" "GPlus.exe" >nul
 if errorlevel 1 exit /b 1
 
-echo Built GammaBooster.exe
+echo Built GPlus.exe

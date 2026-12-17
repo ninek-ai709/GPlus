@@ -1,4 +1,4 @@
-// Embeds the app icon and version info into GammaBooster.exe so Windows (taskbar,
+// Embeds the app icon and version info into GPlus.exe so Windows (taskbar,
 // Alt-Tab, Explorer, Task Manager) always has a proper icon to show.
 fn main() {
     println!("cargo:rerun-if-changed=app.rc");

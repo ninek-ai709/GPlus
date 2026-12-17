@@ -69,6 +69,8 @@ mod win {
         fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
         fn SetForegroundWindow(hwnd: HWND) -> BOOL;
         fn IsIconic(hwnd: HWND) -> BOOL;
+        fn GetAsyncKeyState(key: i32) -> i16;
+        fn GetSystemMetrics(index: i32) -> i32;
     }
     #[link(name = "gdi32")]
     extern "system" {
@@ -184,6 +186,15 @@ mod win {
             let state = PowerThrottlingState { version: 1, control_mask: 1 | 4, state_mask: if background { 1 | 4 } else { 0 } };
             set(process, 4 /* ProcessPowerThrottling */, &state as *const _ as *const c_void,
                 std::mem::size_of::<PowerThrottlingState>() as u32);
+        }
+    }
+
+    /// Whether the primary mouse button is physically held right now (honours swapped buttons).
+    pub fn primary_mouse_down() -> Option<bool> {
+        unsafe {
+            const SM_SWAPBUTTON: i32 = 23;
+            let key = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { 0x02 } else { 0x01 }; // VK_RBUTTON : VK_LBUTTON
+            Some(GetAsyncKeyState(key) as u16 & 0x8000 != 0)
         }
     }
 
@@ -511,6 +522,7 @@ mod stub {
     pub fn init_scheduling() -> SchedInfo { SchedInfo { off_core0: true } }
     pub fn set_efficiency_mode(_: bool) {}
     pub fn trim_memory() {}
+    pub fn primary_mouse_down() -> Option<bool> { None }
     pub fn boost_current_thread() {}
     #[allow(dead_code)]
     pub fn style_window(_: isize, _: [u8; 3]) {}

@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "game-color-profiles"
-version = "2.4.1"
+version = "1.0.0"
 dependencies = [
  "eframe",
  "embed-resource",

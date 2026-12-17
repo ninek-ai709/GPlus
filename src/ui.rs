@@ -5,22 +5,147 @@ use eframe::egui::{
     CornerRadius, CursorIcon, FontFamily, FontId, Id, Margin, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
     TextureHandle, Ui, Vec2,
 };
-use std::sync::Arc;
+use std::sync::{atomic::{AtomicU32, AtomicU8, Ordering}, Arc, Mutex};
 
 // ---------------------------------------------------------------- palette
 
-pub const BG: Color32 = Color32::from_rgb(12, 10, 18);
-pub const SIDEBAR: Color32 = Color32::from_rgb(16, 13, 24);
-pub const SURFACE: Color32 = Color32::from_rgb(24, 20, 35);
-pub const SURFACE_HI: Color32 = Color32::from_rgb(36, 30, 53);
-pub const FIELD: Color32 = Color32::from_rgb(14, 11, 21);
-pub const BORDER: Color32 = Color32::from_rgb(46, 38, 66);
-pub const BORDER_HI: Color32 = Color32::from_rgb(76, 62, 106);
-pub const TEXT: Color32 = Color32::from_rgb(244, 241, 255);
-pub const MUTED: Color32 = Color32::from_rgb(160, 151, 186);
-pub const FAINT: Color32 = Color32::from_rgb(108, 100, 132);
-pub const ACCENT: Color32 = Color32::from_rgb(172, 116, 255);
-pub const ACCENT_DEEP: Color32 = Color32::from_rgb(112, 60, 214);
+// Base palette, tuned for the Violet theme. Every other theme is the same palette with its
+// hue rotated to match that theme's accent, so the whole interface (backgrounds, cards,
+// borders, text tint, gradients) follows the chosen colour, not just the highlights.
+const BASE: [Color32; 10] = [
+    Color32::from_rgb(12, 10, 18),    // bg
+    Color32::from_rgb(16, 13, 24),    // sidebar
+    Color32::from_rgb(24, 20, 35),    // surface
+    Color32::from_rgb(36, 30, 53),    // surface_hi
+    Color32::from_rgb(14, 11, 21),    // field
+    Color32::from_rgb(46, 38, 66),    // border
+    Color32::from_rgb(76, 62, 106),   // border_hi
+    Color32::from_rgb(244, 241, 255), // text
+    Color32::from_rgb(160, 151, 186), // muted
+    Color32::from_rgb(108, 100, 132), // faint
+];
+const N_PAL: usize = 12; // BASE + accent + accent_deep
+
+#[derive(Clone, Copy)]
+pub struct AccentTheme { pub name: &'static str, pub color: Color32, pub deep: Color32 }
+pub const ACCENT_THEMES: [AccentTheme; 5] = [
+    AccentTheme { name: "Violet", color: Color32::from_rgb(172, 116, 255), deep: Color32::from_rgb(112, 60, 214) },
+    AccentTheme { name: "Blue", color: Color32::from_rgb(91, 190, 255), deep: Color32::from_rgb(35, 112, 207) },
+    AccentTheme { name: "Mint", color: Color32::from_rgb(87, 224, 177), deep: Color32::from_rgb(27, 151, 113) },
+    AccentTheme { name: "Rose", color: Color32::from_rgb(255, 118, 177), deep: Color32::from_rgb(203, 58, 121) },
+    AccentTheme { name: "Amber", color: Color32::from_rgb(255, 190, 91), deep: Color32::from_rgb(203, 126, 34) },
+];
+static ACCENT_THEME: AtomicU8 = AtomicU8::new(0);
+#[allow(clippy::declare_interior_mutable_const)]
+const PAL_INIT: AtomicU32 = AtomicU32::new(0);
+static PALETTE: [AtomicU32; N_PAL] = [PAL_INIT; N_PAL];
+static TRANSITION: Mutex<Option<(PaletteArr, PaletteArr, f64)>> = Mutex::new(None);
+type PaletteArr = [Color32; N_PAL];
+const THEME_FADE_SECS: f32 = 0.35;
+
+fn rgb_to_hsl(c: Color32) -> (f32, f32, f32) {
+    let (r, g, b) = (c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (max + min) * 0.5;
+    if max - min < 1e-6 { return (0.0, 0.0, l); }
+    let d = max - min;
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if max == r { (g - b) / d + if g < b { 6.0 } else { 0.0 } } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+    (h * 60.0, s, l)
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32, a: u8) -> Color32 {
+    let h = h.rem_euclid(360.0) / 360.0;
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let ch = |mut t: f32| {
+        if t < 0.0 { t += 1.0; } else if t > 1.0 { t -= 1.0; }
+        let v = if t < 1.0 / 6.0 { p + (q - p) * 6.0 * t } else if t < 0.5 { q } else if t < 2.0 / 3.0 { p + (q - p) * (2.0 / 3.0 - t) * 6.0 } else { p };
+        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    Color32::from_rgba_unmultiplied(ch(h + 1.0 / 3.0), ch(h), ch(h - 1.0 / 3.0), a)
+}
+
+/// Rotates a colour's hue by `degrees`, keeping its saturation and lightness.
+pub fn hue_shift(c: Color32, degrees: f32) -> Color32 {
+    if degrees == 0.0 { return c; }
+    let (h, s, l) = rgb_to_hsl(c);
+    hsl_to_rgb(h + degrees, s, l, c.a())
+}
+
+/// How far the current theme's hue sits from the Violet palette the colours were designed in.
+pub fn theme_hue_shift() -> f32 { theme_shift(ACCENT_THEME.load(Ordering::Relaxed) as usize) }
+fn theme_shift(index: usize) -> f32 {
+    let (violet, _, _) = rgb_to_hsl(ACCENT_THEMES[0].color);
+    let (h, _, _) = rgb_to_hsl(ACCENT_THEMES[index.min(ACCENT_THEMES.len() - 1)].color);
+    h - violet
+}
+
+fn palette_for(index: usize) -> PaletteArr {
+    let theme = ACCENT_THEMES[index.min(ACCENT_THEMES.len() - 1)];
+    let shift = theme_shift(index);
+    let mut out = [Color32::BLACK; N_PAL];
+    for (o, b) in out.iter_mut().zip(BASE.iter()) { *o = hue_shift(*b, shift); }
+    out[10] = theme.color;
+    out[11] = theme.deep;
+    out
+}
+
+fn store_palette(p: &PaletteArr) {
+    for (slot, c) in PALETTE.iter().zip(p.iter()) {
+        slot.store(u32::from_le_bytes(c.to_array()), Ordering::Relaxed);
+    }
+}
+fn current_palette() -> PaletteArr { std::array::from_fn(pal) }
+
+#[inline]
+fn pal(i: usize) -> Color32 {
+    let [r, g, b, a] = PALETTE[i].load(Ordering::Relaxed).to_le_bytes();
+    Color32::from_rgba_premultiplied(r, g, b, a)
+}
+
+/// Selects a theme instantly (used at start-up).
+pub fn set_accent_theme(index: u8) {
+    let index = index.min((ACCENT_THEMES.len() - 1) as u8);
+    ACCENT_THEME.store(index, Ordering::Relaxed);
+    store_palette(&palette_for(index as usize));
+    if let Ok(mut t) = TRANSITION.lock() { *t = None; }
+}
+
+/// Selects a theme with a short cross-fade of the whole palette.
+pub fn fade_to_accent_theme(ctx: &Context, index: u8) {
+    let index = index.min((ACCENT_THEMES.len() - 1) as u8);
+    ACCENT_THEME.store(index, Ordering::Relaxed);
+    let now = ctx.input(|i| i.time);
+    if let Ok(mut t) = TRANSITION.lock() { *t = Some((current_palette(), palette_for(index as usize), now)); }
+    ctx.request_repaint();
+}
+
+/// Advances a running theme cross-fade. Returns true when the palette changed this frame,
+/// so the caller can refresh egui's visuals and the gradient textures.
+pub fn theme_tick(ctx: &Context) -> bool {
+    let Ok(mut guard) = TRANSITION.lock() else { return false };
+    let Some((from, to, start)) = *guard else { return false };
+    let t = (((ctx.input(|i| i.time) - start) as f32) / THEME_FADE_SECS).clamp(0.0, 1.0);
+    let e = easing::cubic_out(t);
+    let mixed: PaletteArr = std::array::from_fn(|i| mix(from[i], to[i], e));
+    store_palette(&mixed);
+    if t >= 1.0 { *guard = None; } else { ctx.request_repaint(); }
+    true
+}
+
+pub fn bg() -> Color32 { pal(0) }
+pub fn sidebar_bg() -> Color32 { pal(1) }
+pub fn surface() -> Color32 { pal(2) }
+pub fn surface_hi() -> Color32 { pal(3) }
+pub fn field() -> Color32 { pal(4) }
+pub fn border() -> Color32 { pal(5) }
+pub fn border_hi() -> Color32 { pal(6) }
+pub fn text_color() -> Color32 { pal(7) }
+pub fn muted() -> Color32 { pal(8) }
+pub fn faint() -> Color32 { pal(9) }
+pub fn accent_color() -> Color32 { pal(10) }
+pub fn accent_deep_color() -> Color32 { pal(11) }
 pub const OK: Color32 = Color32::from_rgb(98, 214, 164);
 pub const WARN: Color32 = Color32::from_rgb(255, 188, 96);
 pub const DANGER: Color32 = Color32::from_rgb(196, 43, 28);
@@ -71,33 +196,35 @@ pub fn install_fonts(ctx: &Context) {
 }
 
 pub fn apply_theme(ctx: &Context) {
+    let accent = accent_color();
+    let accent_deep = accent_deep_color();
     let mut v = egui::Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = SURFACE;
-    v.window_stroke = Stroke::new(1.0_f32, BORDER);
-    v.extreme_bg_color = FIELD;
-    v.faint_bg_color = SURFACE;
-    v.selection.bg_fill = ACCENT_DEEP.gamma_multiply(0.75);
-    v.selection.stroke = Stroke::new(1.5_f32, ACCENT);
-    v.text_cursor.stroke = Stroke::new(2.0_f32, ACCENT);
+    v.panel_fill = bg();
+    v.window_fill = surface();
+    v.window_stroke = Stroke::new(1.0_f32, border());
+    v.extreme_bg_color = field();
+    v.faint_bg_color = surface();
+    v.selection.bg_fill = accent_deep.gamma_multiply(0.75);
+    v.selection.stroke = Stroke::new(1.5_f32, accent);
+    v.text_cursor.stroke = Stroke::new(2.0_f32, accent);
     v.popup_shadow = egui::Shadow::NONE;
     v.window_shadow = egui::Shadow::NONE;
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
         w.corner_radius = CornerRadius::same(RADIUS_SM);
-        w.fg_stroke.color = TEXT;
+        w.fg_stroke.color = text_color();
         w.expansion = 0.0;
     }
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    v.widgets.noninteractive.bg_fill = SURFACE;
-    v.widgets.inactive.bg_fill = FIELD;
-    v.widgets.inactive.weak_bg_fill = SURFACE_HI;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    v.widgets.hovered.bg_fill = SURFACE_HI;
-    v.widgets.hovered.weak_bg_fill = SURFACE_HI;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_HI);
-    v.widgets.active.bg_fill = SURFACE_HI;
-    v.widgets.active.weak_bg_fill = SURFACE_HI;
-    v.widgets.active.bg_stroke = Stroke::new(1.5_f32, ACCENT);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, border());
+    v.widgets.noninteractive.bg_fill = surface();
+    v.widgets.inactive.bg_fill = field();
+    v.widgets.inactive.weak_bg_fill = surface_hi();
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border());
+    v.widgets.hovered.bg_fill = surface_hi();
+    v.widgets.hovered.weak_bg_fill = surface_hi();
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, border_hi());
+    v.widgets.active.bg_fill = surface_hi();
+    v.widgets.active.weak_bg_fill = surface_hi();
+    v.widgets.active.bg_stroke = Stroke::new(1.5_f32, accent);
     ctx.set_visuals(v);
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = Vec2::new(S2, S2);
@@ -119,19 +246,42 @@ pub fn apply_theme(ctx: &Context) {
 pub struct Gfx {
     pub accent: TextureHandle,
     pub presets: [TextureHandle; 4],
+    preset_colors: [[Color32; 3]; 4],
 }
 
 impl Gfx {
     pub fn new(ctx: &Context, preset_colors: [[Color32; 3]; 4]) -> Self {
-        let tex = |name: &str, cols: &[Color32]| {
-            let img = egui::ColorImage { size: [cols.len(), 1], pixels: cols.to_vec() };
-            ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
-        };
-        Self {
-            accent: tex("g-accent", &[ACCENT_DEEP, ACCENT]),
-            presets: [0, 1, 2, 3].map(|i| tex(&format!("g-preset-{i}"), &preset_colors[i])),
-        }
+        let (accent, presets) = Self::images(&preset_colors);
+        let mut n = 0;
+        let mut tex = |img: egui::ColorImage| { n += 1; ctx.load_texture(format!("g-tex-{n}"), img, egui::TextureOptions::LINEAR) };
+        let accent = tex(accent);
+        let presets = presets.map(&mut tex);
+        Self { accent, presets, preset_colors }
     }
+
+    /// Re-tints the gradients in place for the current theme (no new textures are allocated).
+    pub fn refresh(&mut self) {
+        let (accent, presets) = Self::images(&self.preset_colors);
+        self.accent.set(accent, egui::TextureOptions::LINEAR);
+        for (t, img) in self.presets.iter_mut().zip(presets) { t.set(img, egui::TextureOptions::LINEAR); }
+    }
+
+    fn images(preset_colors: &[[Color32; 3]; 4]) -> (egui::ColorImage, [egui::ColorImage; 4]) {
+        let img = |cols: Vec<Color32>| egui::ColorImage { size: [cols.len(), 1], pixels: cols };
+        let shift = current_shift();
+        (
+            img(vec![accent_deep_color(), accent_color()]),
+            std::array::from_fn(|i| img(preset_colors[i].iter().map(|c| hue_shift(*c, shift)).collect())),
+        )
+    }
+}
+
+/// Hue offset that matches the palette currently on screen (follows a cross-fade as it runs).
+fn current_shift() -> f32 {
+    let (violet, _, _) = rgb_to_hsl(ACCENT_THEMES[0].color);
+    let (h, s, _) = rgb_to_hsl(accent_color());
+    if s < 0.05 { return theme_hue_shift(); }
+    h - violet
 }
 
 pub fn gradient(ui: &Ui, tex: &TextureHandle, rect: Rect, radius: impl Into<CornerRadius>, tint: Color32) {
@@ -215,7 +365,73 @@ pub fn label(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> Response 
     resp
 }
 
-pub fn caption(ui: &mut Ui, text: &str) { label(ui, text, semi(11.0), FAINT); }
+pub fn caption(ui: &mut Ui, text: &str) { label(ui, text, semi(11.0), faint()); }
+
+/// Turns what someone typed into a slider value: accepts "1.2", "+5", "−20", "75%", "30°",
+/// and a comma as decimal mark. Clamped to the range and snapped to the step.
+pub fn parse_typed_value(input: &str, spec: &SliderSpec) -> Option<f32> {
+    let cleaned: String = input.trim()
+        .replace(['\u{2212}', '\u{2013}'], "-")
+        .replace(',', ".")
+        .chars().filter(|c| !matches!(c, '%' | '\u{b0}' | ' ' | '+')).collect();
+    let v: f32 = cleaned.parse().ok().filter(|v: &f32| v.is_finite())?;
+    Some(((v / spec.step).round() * spec.step).clamp(spec.min, spec.max))
+}
+
+/// A slider's value readout that can be clicked to type an exact number.
+/// Enter (or clicking away) applies it; Esc cancels. Returns the typed value when applied.
+pub fn value_field(ui: &mut Ui, id_src: &str, shown: &str, raw: &str, color: Color32, spec: &SliderSpec, enabled: bool) -> Option<f32> {
+    let id = Id::new(("value-edit", id_src));
+    let font = semi(14.0);
+    let editing: Option<String> = ui.data(|d| d.get_temp::<String>(id));
+    if let Some(mut text) = editing {
+        let edit_id = id.with("te");
+        let mut out = egui::TextEdit::singleline(&mut text)
+            .id(edit_id)
+            .font(font)
+            .desired_width(74.0)
+            .horizontal_align(egui::Align::RIGHT)
+            .margin(Margin::symmetric(6, 2))
+            .show(ui);
+        // When the box first opens, select the old value so typing replaces it.
+        let select_id = id.with("select-all");
+        if ui.data(|d| d.get_temp::<bool>(select_id)).is_some() {
+            let len = text.chars().count();
+            out.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0), egui::text::CCursor::new(len))));
+            out.state.store(ui.ctx(), edit_id);
+            ui.data_mut(|d| d.remove::<bool>(select_id));
+        }
+        let resp = out.response;
+        if !resp.has_focus() && !resp.lost_focus() { resp.request_focus(); }
+        let (enter, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        if escape {
+            ui.data_mut(|d| d.remove::<String>(id));
+            return None;
+        }
+        if enter || resp.lost_focus() {
+            ui.data_mut(|d| d.remove::<String>(id));
+            return parse_typed_value(&text, spec);
+        }
+        ui.data_mut(|d| d.insert_temp(id, text));
+        return None;
+    }
+    let g = elided(ui, shown, font, color, 160.0);
+    let pad = Vec2::new(6.0, 2.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(g.size() + 2.0 * pad, sense);
+    let hover = anim(ui.ctx(), id.with("h"), enabled && resp.hovered(), 0.12);
+    if hover > 0.0 {
+        ui.painter().rect(rect, CornerRadius::same(6), alpha(surface_hi(), hover), Stroke::new(1.0_f32, alpha(border_hi(), hover)), StrokeKind::Inside);
+    }
+    ui.painter().galley(rect.min + pad, g, color);
+    if enabled && resp.clicked() {
+        ui.data_mut(|d| { d.insert_temp(id, raw.to_string()); d.insert_temp(id.with("select-all"), true); });
+        ui.ctx().request_repaint();
+    }
+    if enabled { resp.on_hover_cursor(CursorIcon::Text).on_hover_text("Click to type a value"); }
+    None
+}
 
 // ---------------------------------------------------------------- icons
 
@@ -280,7 +496,7 @@ pub enum Kind { Primary, Ghost, Danger }
 #[allow(clippy::too_many_arguments)]
 pub fn button(ui: &mut Ui, gfx: &Gfx, id_src: &str, text: &str, ic: Option<Icon>, kind: Kind, width: f32, enabled: bool) -> Response {
     let font = semi(13.0);
-    let text_w = if text.is_empty() { 0.0 } else { elided(ui, text, font.clone(), TEXT, 1000.0).size().x };
+    let text_w = if text.is_empty() { 0.0 } else { elided(ui, text, font.clone(), text_color(), 1000.0).size().x };
     let content_w = text_w + if ic.is_some() { 16.0 + if text.is_empty() { 0.0 } else { S2 } } else { 0.0 };
     let w = if width > 0.0 { width } else { content_w + 2.0 * S4 };
     let sense = if enabled { Sense::click() } else { Sense::hover() };
@@ -296,11 +512,11 @@ pub fn button(ui: &mut Ui, gfx: &Gfx, id_src: &str, text: &str, ic: Option<Icon>
         Kind::Primary => {
             gradient(ui, &gfx.accent, r, cr, alpha(Color32::WHITE, opacity));
             if hover > 0.0 { ui.painter().rect_filled(r, cr, alpha(Color32::WHITE, 0.10 * hover)); }
-            (alpha(Color32::WHITE, opacity), Stroke::new(1.0_f32, alpha(mix(ACCENT, Color32::WHITE, 0.25), 0.55 * opacity)))
+            (alpha(Color32::WHITE, opacity), Stroke::new(1.0_f32, alpha(mix(accent_color(), Color32::WHITE, 0.25), 0.55 * opacity)))
         }
         Kind::Ghost => {
-            ui.painter().rect_filled(r, cr, alpha(mix(SURFACE, SURFACE_HI, hover), opacity));
-            (alpha(mix(MUTED, TEXT, hover), opacity), Stroke::new(1.0_f32, alpha(mix(BORDER, BORDER_HI, hover), opacity)))
+            ui.painter().rect_filled(r, cr, alpha(mix(surface(), surface_hi(), hover), opacity));
+            (alpha(mix(muted(), text_color(), hover), opacity), Stroke::new(1.0_f32, alpha(mix(border(), border_hi(), hover), opacity)))
         }
         Kind::Danger => {
             ui.painter().rect_filled(r, cr, alpha(mix(DANGER, mix(DANGER, Color32::WHITE, 0.12), hover), opacity));
@@ -323,17 +539,17 @@ pub fn button(ui: &mut Ui, gfx: &Gfx, id_src: &str, text: &str, ic: Option<Icon>
 
 pub fn switch(ui: &mut Ui, gfx: &Gfx, id_src: &str, on: &mut bool, text: &str) -> bool {
     let font = semi(12.5);
-    let text_w = elided(ui, text, font.clone(), TEXT, 400.0).size().x;
+    let text_w = elided(ui, text, font.clone(), text_color(), 400.0).size().x;
     let size = Vec2::new(S3 + 34.0 + S2 + text_w + S3 + 2.0, CONTROL_H);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let id = Id::new(("switch", id_src));
     let hover = anim(ui.ctx(), id.with("h"), resp.hovered(), 0.14);
     let t = anim(ui.ctx(), id.with("on"), *on, 0.22);
     let p = ui.painter();
-    p.rect(rect, CornerRadius::same(19), mix(SURFACE, SURFACE_HI, hover), Stroke::new(1.0_f32, mix(BORDER, BORDER_HI, hover)), StrokeKind::Inside);
+    p.rect(rect, CornerRadius::same(19), mix(surface(), surface_hi(), hover), Stroke::new(1.0_f32, mix(border(), border_hi(), hover)), StrokeKind::Inside);
     let track = Rect::from_min_size(Pos2::new(rect.left() + S3, rect.center().y - 10.0), Vec2::new(34.0, 20.0));
     paint_toggle(ui, gfx, track, t, hover, 1.0);
-    ui.painter().text(Pos2::new(track.right() + S2, rect.center().y), Align2::LEFT_CENTER, text, font, mix(MUTED, TEXT, t.max(hover)));
+    ui.painter().text(Pos2::new(track.right() + S2, rect.center().y), Align2::LEFT_CENTER, text, font, mix(muted(), text_color(), t.max(hover)));
     let clicked = resp.clicked();
     resp.on_hover_cursor(CursorIcon::PointingHand);
     if clicked { *on = !*on; }
@@ -343,11 +559,11 @@ pub fn switch(ui: &mut Ui, gfx: &Gfx, id_src: &str, on: &mut bool, text: &str) -
 /// The 34x20 track + knob used by every toggle. `t` = on-ness 0..1.
 pub fn paint_toggle(ui: &Ui, gfx: &Gfx, track: Rect, t: f32, hover: f32, opacity: f32) {
     let p = ui.painter();
-    p.rect_filled(track, CornerRadius::same(10), alpha(FIELD, opacity));
-    p.rect_stroke(track, CornerRadius::same(10), Stroke::new(1.0_f32, alpha(BORDER_HI, opacity)), StrokeKind::Inside);
+    p.rect_filled(track, CornerRadius::same(10), alpha(field(), opacity));
+    p.rect_stroke(track, CornerRadius::same(10), Stroke::new(1.0_f32, alpha(border_hi(), opacity)), StrokeKind::Inside);
     if t > 0.0 { gradient(ui, &gfx.accent, track, CornerRadius::same(10), alpha(Color32::WHITE, t * opacity)); }
     let knob_x = egui::lerp(track.left() + 10.0..=track.right() - 10.0, t);
-    ui.painter().circle_filled(Pos2::new(knob_x, track.center().y), 7.0 + hover * 0.6, alpha(mix(MUTED, Color32::WHITE, t), opacity));
+    ui.painter().circle_filled(Pos2::new(knob_x, track.center().y), 7.0 + hover * 0.6, alpha(mix(muted(), Color32::WHITE, t), opacity));
 }
 
 /// Full-width settings row: title + description on the left, toggle on the right.
@@ -362,11 +578,11 @@ pub fn switch_row(ui: &mut Ui, gfx: &Gfx, id_src: &str, on: &mut bool, title: &s
     let t = anim(ui.ctx(), id.with("on"), *on, 0.22);
     let en = anim(ui.ctx(), id.with("e"), enabled, 0.2);
     let op = 0.4 + 0.6 * en;
-    if hover > 0.0 { ui.painter().rect_filled(rect, CornerRadius::same(RADIUS_SM), alpha(SURFACE_HI, 0.6 * hover)); }
+    if hover > 0.0 { ui.painter().rect_filled(rect, CornerRadius::same(RADIUS_SM), alpha(surface_hi(), 0.6 * hover)); }
     let track = Rect::from_min_size(Pos2::new(rect.right() - S3 - 34.0, rect.center().y - 10.0), Vec2::new(34.0, 20.0));
     let text_w = track.left() - rect.left() - S3 - S4;
-    paint_text(ui, Pos2::new(rect.left() + S3, rect.center().y - 9.0), Align2::LEFT_CENTER, title, semi(13.5), alpha(TEXT, op), text_w);
-    paint_text(ui, Pos2::new(rect.left() + S3, rect.center().y + 10.0), Align2::LEFT_CENTER, desc, regular(12.0), alpha(MUTED, op), text_w);
+    paint_text(ui, Pos2::new(rect.left() + S3, rect.center().y - 9.0), Align2::LEFT_CENTER, title, semi(13.5), alpha(text_color(), op), text_w);
+    paint_text(ui, Pos2::new(rect.left() + S3, rect.center().y + 10.0), Align2::LEFT_CENTER, desc, regular(12.0), alpha(muted(), op), text_w);
     paint_toggle(ui, gfx, track, t, hover, op);
     let clicked = enabled && resp.clicked();
     if enabled { resp.on_hover_cursor(CursorIcon::PointingHand); }
@@ -378,7 +594,7 @@ pub fn switch_row(ui: &mut Ui, gfx: &Gfx, id_src: &str, on: &mut bool, title: &s
 pub fn divider(ui: &mut Ui) {
     let w = ui.available_width();
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
-    ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0_f32, alpha(BORDER, 0.8)));
+    ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0_f32, alpha(border(), 0.8)));
 }
 
 // ---------------------------------------------------------------- tabs
@@ -388,7 +604,7 @@ pub fn tabs(ui: &mut Ui, id_src: &str, labels: &[&str], selected: usize) -> Opti
     let id = Id::new(("tabs", id_src));
     let font = semi(14.0);
     let pad = S4;
-    let widths: Vec<f32> = labels.iter().map(|l| elided(ui, l, font.clone(), TEXT, 400.0).size().x + 2.0 * pad).collect();
+    let widths: Vec<f32> = labels.iter().map(|l| elided(ui, l, font.clone(), text_color(), 400.0).size().x + 2.0 * pad).collect();
     let total: f32 = widths.iter().sum::<f32>() + S1 * (labels.len().saturating_sub(1)) as f32;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total, 40.0), Sense::hover());
     let mut x = rect.left();
@@ -400,8 +616,8 @@ pub fn tabs(ui: &mut Ui, id_src: &str, labels: &[&str], selected: usize) -> Opti
         let resp = ui.interact(r, id.with(i), Sense::click());
         let hover = anim(ui.ctx(), id.with(("h", i)), resp.hovered(), 0.12);
         let on = anim(ui.ctx(), id.with(("on", i)), i == selected, 0.2);
-        if hover > 0.0 { ui.painter().rect_filled(r.shrink2(Vec2::new(2.0, 4.0)), CornerRadius::same(8), alpha(SURFACE, hover)); }
-        let col = mix(mix(MUTED, TEXT, hover * 0.5), TEXT, on);
+        if hover > 0.0 { ui.painter().rect_filled(r.shrink2(Vec2::new(2.0, 4.0)), CornerRadius::same(8), alpha(surface(), hover)); }
+        let col = mix(mix(muted(), text_color(), hover * 0.5), text_color(), on);
         ui.painter().text(r.center() - Vec2::new(0.0, 1.0), Align2::CENTER_CENTER, label, font.clone(), col);
         if resp.clicked() && i != selected { picked = Some(i); }
         resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -416,7 +632,7 @@ pub fn tabs(ui: &mut Ui, id_src: &str, labels: &[&str], selected: usize) -> Opti
 }
 
 fn gradient_line(ui: &Ui, r: Rect) {
-    ui.painter().rect_filled(r, CornerRadius::same(2), ACCENT);
+    ui.painter().rect_filled(r, CornerRadius::same(2), accent_color());
 }
 
 // ---------------------------------------------------------------- slider
@@ -460,21 +676,21 @@ pub fn slider(ui: &mut Ui, gfx: &Gfx, id_src: &str, value: f32, spec: &SliderSpe
     let op = 0.35 + 0.65 * en;
     let p = ui.painter();
     let cr = CornerRadius::same(3);
-    p.rect_filled(rail, cr, FIELD);
-    p.rect_stroke(rail, cr, Stroke::new(1.0_f32, alpha(BORDER_HI, op)), StrokeKind::Outside);
+    p.rect_filled(rail, cr, field());
+    p.rect_stroke(rail, cr, Stroke::new(1.0_f32, alpha(border_hi(), op)), StrokeKind::Outside);
     let dt = ((spec.default - spec.min) / span).clamp(0.0, 1.0);
     let dx = rail.left() + dt * rail.width();
-    p.line_segment([Pos2::new(dx, rail.top() - 5.0), Pos2::new(dx, rail.bottom() + 5.0)], Stroke::new(1.5_f32, alpha(FAINT, op)));
+    p.line_segment([Pos2::new(dx, rail.top() - 5.0), Pos2::new(dx, rail.bottom() + 5.0)], Stroke::new(1.5_f32, alpha(faint(), op)));
     let hx = rail.left() + t * rail.width();
     let fill = Rect::from_min_max(rail.min, Pos2::new(hx.max(rail.left() + 6.0), rail.max.y));
     gradient(ui, &gfx.accent, fill, cr, alpha(Color32::WHITE, op));
     let p = ui.painter();
     let c = Pos2::new(hx, rail.center().y);
     if active > 0.0 || hover > 0.0 {
-        p.circle_filled(c, 9.0 + 6.0 * active.max(hover * 0.5), alpha(ACCENT, 0.18 * active.max(hover * 0.6) * op));
+        p.circle_filled(c, 9.0 + 6.0 * active.max(hover * 0.5), alpha(accent_color(), 0.18 * active.max(hover * 0.6) * op));
     }
     p.circle_filled(c, 8.0 + hover * 1.5, alpha(Color32::WHITE, op));
-    p.circle_stroke(c, 8.0 + hover * 1.5, Stroke::new(2.0_f32, alpha(ACCENT, op)));
+    p.circle_stroke(c, 8.0 + hover * 1.5, Stroke::new(2.0_f32, alpha(accent_color(), op)));
     if enabled { resp.on_hover_cursor(CursorIcon::PointingHand); }
     out
 }
@@ -490,16 +706,16 @@ pub fn segmented(ui: &mut Ui, id_src: &str, options: &[&str], selected: usize) -
     let seg_w = inner.width() / n;
     let x = ease(ui.ctx(), id.with("x"), selected as f32, 0.24);
     let p = ui.painter();
-    p.rect(rect, CornerRadius::same(11), FIELD, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
+    p.rect(rect, CornerRadius::same(11), field(), Stroke::new(1.0_f32, border()), StrokeKind::Inside);
     let pill = Rect::from_min_size(Pos2::new(inner.left() + x * seg_w, inner.top()), Vec2::new(seg_w, inner.height()));
-    p.rect(pill, CornerRadius::same(8), SURFACE_HI, Stroke::new(1.0_f32, alpha(ACCENT, 0.7)), StrokeKind::Inside);
+    p.rect(pill, CornerRadius::same(8), surface_hi(), Stroke::new(1.0_f32, alpha(accent_color(), 0.7)), StrokeKind::Inside);
     let mut picked = None;
     for (i, opt) in options.iter().enumerate() {
         let r = Rect::from_min_size(Pos2::new(inner.left() + i as f32 * seg_w, inner.top()), Vec2::new(seg_w, inner.height()));
         let resp = ui.interact(r, id.with(i), Sense::click());
         let hover = anim(ui.ctx(), id.with(("h", i)), resp.hovered(), 0.12);
         let near = (1.0 - (x - i as f32).abs()).clamp(0.0, 1.0);
-        let col = mix(mix(MUTED, TEXT, hover * 0.6), TEXT, near);
+        let col = mix(mix(muted(), text_color(), hover * 0.6), text_color(), near);
         paint_text(ui, r.center(), Align2::CENTER_CENTER, opt, semi(12.5), col, seg_w - S2);
         if resp.clicked() && i != selected { picked = Some(i); }
         resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -511,8 +727,8 @@ pub fn segmented(ui: &mut Ui, id_src: &str, options: &[&str], selected: usize) -
 
 pub fn card<R>(ui: &mut Ui, pad: i8, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
     egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER))
+        .fill(surface())
+        .stroke(Stroke::new(1.0_f32, border()))
         .corner_radius(CornerRadius::same(RADIUS))
         .inner_margin(Margin::same(pad))
         .show(ui, |ui| {
@@ -524,9 +740,9 @@ pub fn card<R>(ui: &mut Ui, pad: i8, add: impl FnOnce(&mut Ui) -> R) -> egui::In
 pub fn section(ui: &mut Ui, title: &str, desc: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = S3;
-        label(ui, title, semi(15.0), TEXT);
+        label(ui, title, semi(15.0), text_color());
         ui.add_space(0.0);
-        label(ui, desc, regular(12.5), MUTED);
+        label(ui, desc, regular(12.5), muted());
     });
     ui.add_space(S3);
 }
@@ -550,9 +766,9 @@ pub fn text_field(ui: &mut Ui, id_src: &str, value: &mut String, hint: &str, wid
     ui.add(
         egui::TextEdit::singleline(value)
             .id(Id::new(("field", id_src)))
-            .hint_text(egui::RichText::new(hint).color(FAINT))
+            .hint_text(egui::RichText::new(hint).color(faint()))
             .font(regular(13.5))
-            .text_color(TEXT)
+            .text_color(text_color())
             .margin(Margin::symmetric(12, 10))
             .desired_width(width - 24.0)
             .min_size(Vec2::new(width, CONTROL_H)),
